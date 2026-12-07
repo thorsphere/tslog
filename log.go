@@ -1,57 +1,50 @@
-// Package tslog implements logging that tries to keep it simple.
+// Required Notice: Copyright (c) 2023-2026 thorsphere (https://thorsphere.com)
 //
-// The tslog package is a logging interface in Go that tries to keep it simple.
-// It provides log levels Trace, Debug, Info, Warn, Error and Fatal.
-// The log messages are formatted in JSON format to enable parsing.
-// The predefined default logger is set to log to Stdout on Info level. A new
-// logger instance can be created with New(). The output of a logger can be set
-// to a specific file, a temporary file, to Stdout and to discard.
-// All function calls return an error, if any.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
+// Package tslog provides severity-filtered, newline-delimited JSON logging.
 //
-// Copyright (c) 2023-2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// The package-level logging functions use the shared logger returned by
+// [Default]. Use [New] for an independently configured logger. Both start
+// at [InfoLevel] and write to standard output.
+//
+// Each record has a time in RFC3339Nano format, a lowercase level, and a msg.
+// Configuration operations return errors; logging calls do not report write
+// errors. Logging at [FatalLevel] does not terminate the program.
 package tslog
 
-// Import tsfio.
+// Import packages.
 import (
-	"log/slog" // slog
-	"time"     // time
+	"log/slog" // Import the slog package for the underlying severity levels.
+	"time"     // Import the time package for the record timestamp format.
 
-	"github.com/thorsphere/tsfio" // tsfio
+	"github.com/thorsphere/tsfio" // Import the tsfio package for the Filename type.
 )
 
 // Level represents the severity of a logging event.
-// The levels are Trace, Debug, Info, Warn, Error and Fatal.
-type (
-	Level slog.Level
-)
+// Thresholds can use any value from [TraceLevel] through [FatalLevel].
+type Level slog.Level
 
-// Strings for special loggers
+// StdoutLogger, DiscardLogger, and TmpLogger are reserved output names.
 const (
-	StdoutLogger  tsfio.Filename = tsfio.Filename("stdout")  // Stdout
-	DiscardLogger tsfio.Filename = tsfio.Filename("discard") // discard, no logging
-	TmpLogger     tsfio.Filename = tsfio.Filename("tmp")     // temporary file
+	StdoutLogger  tsfio.Filename = "stdout"  // Write to standard output.
+	DiscardLogger tsfio.Filename = "discard" // Discard all records.
+	TmpLogger     tsfio.Filename = "tmp"     // Write to a new temporary file.
 )
 
-// Levels for log levels.
+// TraceLevel through FatalLevel are the named severities, in increasing order.
 const (
-	// Trace: log the execution of code of the app
-	TraceLevel Level = Level(slog.LevelDebug - 4)
-	// Debug: log detailed events for debugging of the app
-	DebugLevel Level = Level(slog.LevelDebug)
-	// Info: log an event under normal conditions of the app
-	InfoLevel Level = Level(slog.LevelInfo)
-	// Warn: log an unintended event, which is tried to be recovered and potentially
-	// impacting execution of the app
-	WarnLevel Level = Level(slog.LevelWarn)
-	// Error: log an unexpected event with at least one function of the app being not operable
-	ErrorLevel Level = Level(slog.LevelError)
-	// Fatal: log an unexpected critical event forcing a shutdown of the app
-	FatalLevel Level = Level(slog.LevelError + 4)
+	TraceLevel Level = Level(slog.LevelDebug - 4) // Fine-grained execution traces.
+	DebugLevel Level = Level(slog.LevelDebug)     // Diagnostic details.
+	InfoLevel  Level = Level(slog.LevelInfo)      // Normal application events.
+	WarnLevel  Level = Level(slog.LevelWarn)      // Unexpected but recoverable conditions.
+	ErrorLevel Level = Level(slog.LevelError)     // Operation failures.
+	FatalLevel Level = Level(slog.LevelError + 4) // Critical failures; logging does not exit.
 )
 
-// Strings for log levels as string.
+// traceString through fatalString are the severity labels used in JSON records.
 const (
 	traceString string = "trace" // Trace level as string
 	debugString string = "debug" // Debug level as string
@@ -61,68 +54,78 @@ const (
 	fatalString string = "fatal" // Fatal level as string
 )
 
-// Defaults for logging
+// timeLayout, defaultPattern, and defaultMinLvl define the logging defaults.
 const (
-	// Layout for timestamp in the log message
-	timeLayout string = time.RFC3339Nano
-	// Root element for temporary file
-	defaultPattern string = "tslog"
-	// Default log level is InfoLevel
-	defaultMinLvl Level = InfoLevel
+	timeLayout     string = time.RFC3339Nano // JSON timestamp format.
+	defaultPattern string = "tslog"          // Temporary file name prefix.
+	defaultMinLvl  Level  = InfoLevel        // Initial logging threshold.
 )
 
-// Global logger to provide a predefined standard logger
-var (
-	globalLogger *Logger = New()
-)
+// globalLogger is the shared logger used by the package-level functions.
+var globalLogger = New()
 
-// Default returns the global predefined standard logger
+// Default returns the shared logger used by the package-level functions.
 func Default() *Logger {
+	// Return the shared instance so configuration changes affect package-level logging.
 	return globalLogger
 }
 
-// SetLevel sets the logging level. All levels equal or higher than the set level
-// are logged. All log messages with levels below the set level are discarded.
-// SetLevel returns an error for undefined levels, otherwise nil.
+// SetLevel sets the default logger's minimum severity to level. Events at level
+// or higher are eligible for logging. Values between named levels are valid.
+// If level is outside [TraceLevel] through [FatalLevel], SetLevel clamps it to
+// the nearest endpoint and returns an error.
 func SetLevel(level Level) error {
+	// Apply the threshold to the shared logger.
 	return globalLogger.SetLevel(level)
 }
 
-// SetOutput sets the logging output to fn. Special loggers are
-// 'stdout' for logging to Stdout (default)
-// 'discard' for no logging
-// 'tmp' for logging to tslog_* in the temporary directory
-// If SetOuput returns an error, logging is set to Stdout
+// SetOutput sets the default logger's destination to fn without changing its
+// severity threshold. Use [StdoutLogger] to write to standard output,
+// [DiscardLogger] to discard records, or [TmpLogger] to write to a new tslog_*
+// file in the system temporary directory. Other values are treated as file paths.
+//
+// Switching closes the previous logger-owned file without deleting it. If
+// SetOutput returns an error, the logger falls back to standard output. Do not
+// call SetOutput concurrently with logging or another output change on [Default].
 func SetOutput(fn tsfio.Filename) error {
+	// Apply the destination to the shared logger.
 	return globalLogger.SetOutput(fn)
 }
 
-// Trace logs a message at Trace level on the global predefined standard logger.
+// Trace logs msg at [TraceLevel] on the default logger.
 func Trace(msg string) {
+	// Send the event to the shared logger.
 	globalLogger.Trace(msg)
 }
 
-// Debug logs a message at Debug level on the global predefined standard logger.
+// Debug logs msg at [DebugLevel] on the default logger.
 func Debug(msg string) {
+	// Send the event to the shared logger.
 	globalLogger.Debug(msg)
 }
 
-// Info logs a message at Info level on the global predefined standard logger.
+// Info logs msg at [InfoLevel] on the default logger.
 func Info(msg string) {
+	// Send the event to the shared logger.
 	globalLogger.Info(msg)
 }
 
-// Warn logs a message at Warn level on the global predefined standard logger.
+// Warn logs msg at [WarnLevel] on the default logger.
 func Warn(msg string) {
+	// Send the event to the shared logger.
 	globalLogger.Warn(msg)
 }
 
-// Error logs error err at Error level on the global predefined standard logger.
+// Error logs the message from err at [ErrorLevel] on the default logger.
+// The caller must provide a non-nil err.
 func Error(err error) {
+	// Send the error to the shared logger.
 	globalLogger.Error(err)
 }
 
-// Fatal logs error err at Fatal level on the global predefined standard logger.
+// Fatal logs the message from err at [FatalLevel] on the default logger
+// without terminating the program. The caller must provide a non-nil err.
 func Fatal(err error) {
+	// Send the error to the shared logger.
 	globalLogger.Fatal(err)
 }
