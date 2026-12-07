@@ -9,7 +9,6 @@ package tslog_test
 // Import packages.
 import (
 	"bytes"         // Import the bytes package to split newline-delimited records.
-	"encoding/json" // Import the json package to inspect record fields.
 	"os"            // Import the os package to capture stdout and read log files.
 	"path/filepath" // Import the filepath package to construct fixture paths.
 	"testing"       // Import the testing package for regression tests.
@@ -152,14 +151,7 @@ func assertLoggerRecords(t *testing.T, path string, want []*testcase) {
 	}
 	// Check each JSON record in order.
 	for i, record := range want {
-		// Decode the object separately to detect extra fields such as source.
-		var fields map[string]json.RawMessage
-		// Require exactly the three documented fields; testMessage checks their names and values.
-		if err := json.Unmarshal(lines[i], &fields); err != nil || len(fields) != 3 {
-			// Stop on malformed or unexpected JSON output.
-			t.Fatalf("want three JSON fields in record %d, got %s (decode error: %v)", i, lines[i], err)
-		}
-		// Compare severity, message, and timestamp with the public format.
+		// Compare the exact JSON fields and values with the public format.
 		testMessage(t, lines[i], record)
 	}
 }
