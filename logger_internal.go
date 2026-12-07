@@ -1,115 +1,115 @@
-// Copyright (c) 2023-2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2023-2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tslog
 
-// Import standard library packages and tserr.
+// Import packages.
 import (
-	"context"  // context
-	"io"       // io
-	"log/slog" // slog
-	"os"       // os
+	"context"  // Import the context package for log dispatch.
+	"io"       // Import the io package for JSON output writers.
+	"log/slog" // Import the slog package for JSON record handling.
+	"os"       // Import the os package for named and temporary files.
 
-	"github.com/thorsphere/tserr" // tserr
-	"github.com/thorsphere/tsfio" // tsfio
+	"github.com/thorsphere/tserr" // Import the tserr package to wrap file errors.
+	"github.com/thorsphere/tsfio" // Import the tsfio package to validate and open named files.
 )
 
-// closeOut closes the output file for logging, if it is owned by the logger and
-// returns an error, if any. If the output file is not owned by the logger,
-// e.g. os.Stdout or os.Stderr, closeOut does not close the file and returns nil.
+// closeOut releases the current owned file and returns any close error.
+// It does nothing when the current destination is not owned by the logger.
 func (l *Logger) closeOut() error {
-	// Do not close Stdout or Stderr
-	if !l.outOwned {
-		// Do not close if io.Writer is not owned by the logger, e.g. os.Stdout or os.Stderr,
-		// and return nil
-		l.out = nil
-		l.outFn = ""
+	// Save the file so its name is available even after clearing ownership.
+	f := l.outFile
+	// Leave stdout and discard alone because neither is owned.
+	if f == nil {
+		// Return no error when there is nothing to close.
 		return nil
 	}
 
-	// If the output file has a Close method, close the file and return an error, if any
-	if closer, ok := l.out.(io.Closer); ok {
-		// If the file is os.Stdout or os.Stderr, do not close it and skip
-		if f, ok := closer.(*os.File); ok && (f == os.Stdout || f == os.Stderr) {
-			// Do not close os.Stdout or os.Stderr and skip
-		} else if err := closer.Close(); err != nil { // Close the file and return an error, if any
-			// Return an error for closing the file
-			return tserr.Op(&tserr.OpArgs{Op: "close log file", Fn: string(l.outFn), Err: err})
-		}
+	// Clear ownership so a failed close is not retried on a later switch.
+	l.outFile = nil
+	// Close the file before changing destinations.
+	if err := f.Close(); err != nil {
+		// Report the actual file path and preserve the underlying error.
+		return tserr.Op(&tserr.OpArgs{Op: "close log output", Fn: f.Name(), Err: err})
 	}
-	// Set l.out to nil
-	l.out = nil
-	// Set logging output filename to an empty string
-	l.outFn = ""
-	// Set l.outOwned to false
-	l.outOwned = false
-	// Return nil
+	// Return no error after closing the file.
 	return nil
 }
 
-// setFile sets logging to a io.Writer f with filename fn and retrieves whether
-// the file is owned by the logger.
-func (l *Logger) setFile(f io.Writer, fn tsfio.Filename, o bool) {
-	// Set l.out to f
-	l.out = f
-	// Set logging output filename to fn
-	l.outFn = fn
-	// Set l.outOwned to o
-	l.outOwned = o
-	// Create a new JSON handler for logging to file f with minimum level l.minLvl
-	h := slog.NewJSONHandler(f, &slog.HandlerOptions{AddSource: false, Level: l.minLvl, ReplaceAttr: level})
-	// Set l.logger to a new slog.Logger with the created handler
+// openOutputFile returns an owned log file for fn or an error. The caller
+// handles the stdout and discard destinations before calling openOutputFile.
+func openOutputFile(fn tsfio.Filename) (*os.File, error) {
+	// Create a new file in the system temporary directory for the reserved name.
+	if fn == TmpLogger {
+		// Construct the pattern for temporary log files.
+		pattern := defaultPattern + "_*"
+		// Open a new temporary file using the system default location.
+		f, err := os.CreateTemp("", pattern)
+		// Report temporary file creation failures with the requested pattern.
+		if err != nil {
+			// Preserve the original filesystem error.
+			return nil, tserr.Op(&tserr.OpArgs{Op: "create temp file", Fn: pattern, Err: err})
+		}
+		// Return the new temporary file for logging.
+		return f, nil
+	}
+	// Let tsfio validate the name and open the file for append.
+	return tsfio.OpenFile(fn)
+}
+
+// setWriter routes JSON records to w without changing the threshold or ownership.
+func (l *Logger) setWriter(w io.Writer) {
+	// Keep slog's JSON timestamp encoding and customize the severity label.
+	h := slog.NewJSONHandler(w, &slog.HandlerOptions{Level: l.minLvl, ReplaceAttr: replaceLevel})
+	// Use the new handler for subsequent logging calls.
 	l.logger = slog.New(h)
 }
 
-// setStdout sets logging to Stdout.
-func (l *Logger) setStdout() {
-	// Set logging output to Stdout
-	l.setFile(os.Stdout, StdoutLogger, false)
-}
-
-// noLogger sets logging to discard logging.
-func (l *Logger) noLogger() {
-	// Set logging output to discard
-	l.setFile(io.Discard, DiscardLogger, false)
-}
-
-// trylog logs message msg, if lvl is equal to or higher than the
-// minimum log level.
+// tryLog logs msg at lvl if the current destination and threshold allow it.
 func (l *Logger) tryLog(lvl Level, msg string) {
+	// Let the current handler decide whether to emit the record.
 	l.logger.Log(context.Background(), slog.Level(lvl), msg)
 }
 
-// level implements ReplaceAttr of type HandlerOptions. It changes the way levels are
-// printed for both the standard log levels and the custom log levels.
-func level(groups []string, a slog.Attr) slog.Attr {
-	// If the attribute is the log level, change its value to the string representation
-	// of the log level
-	if a.Key == slog.LevelKey {
-		// Retrieve the log level as slog.Level
-		lvl := Level(a.Value.Any().(slog.Level))
-		// Return the string representation for log level lvl
-		switch {
-		case lvl <= TraceLevel:
-			a.Value = slog.StringValue(traceString)
-		case lvl <= DebugLevel:
-			a.Value = slog.StringValue(debugString)
-		case lvl <= InfoLevel:
-			a.Value = slog.StringValue(infoString)
-		case lvl <= WarnLevel:
-			a.Value = slog.StringValue(warnString)
-		case lvl <= ErrorLevel:
-			a.Value = slog.StringValue(errorString)
-		default:
-			a.Value = slog.StringValue(fatalString)
-		}
+// replaceLevel returns the built-in severity attribute with a lowercase label,
+// leaving other attributes unchanged.
+func replaceLevel(groups []string, a slog.Attr) slog.Attr {
+	// Ignore grouped attributes and keys other than the built-in severity key.
+	if len(groups) != 0 || a.Key != slog.LevelKey {
+		// Keep the original attribute.
+		return a
 	}
-	// If the attribute is the time, format it according to timeLayout
-	if a.Key == slog.TimeKey {
-		// Format the time using the timeLayout constant
-		a.Value = slog.StringValue(a.Value.Time().Format(timeLayout))
+	// Recognize slog's severity value without assuming that every level key holds one.
+	severity, ok := a.Value.Any().(slog.Level)
+	// Leave same-named attributes of other types unchanged.
+	if !ok {
+		// Keep the original value rather than failing the log call.
+		return a
 	}
-	// Return the attribute
+	// Map the severity to the corresponding lowercase label.
+	switch lvl := Level(severity); {
+	case lvl <= TraceLevel:
+		// Emit the lowercase trace label.
+		a.Value = slog.StringValue(traceString)
+	case lvl <= DebugLevel:
+		// Emit the lowercase debug label.
+		a.Value = slog.StringValue(debugString)
+	case lvl <= InfoLevel:
+		// Emit the lowercase info label.
+		a.Value = slog.StringValue(infoString)
+	case lvl <= WarnLevel:
+		// Emit the lowercase warn label.
+		a.Value = slog.StringValue(warnString)
+	case lvl <= ErrorLevel:
+		// Emit the lowercase error label.
+		a.Value = slog.StringValue(errorString)
+	default:
+		// Emit the lowercase fatal label.
+		a.Value = slog.StringValue(fatalString)
+	}
+	// Return the formatted severity attribute.
 	return a
-
 }
