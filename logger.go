@@ -1,175 +1,141 @@
-// Copyright (c) 2023-2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.5
+// Required Notice: Copyright (c) 2023-2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tslog
 
-// Import standard library packages, tserr and tsfio.
+// Import packages.
 import (
-	"fmt"      // fmt
-	"io"       // io
-	"log/slog" // slog
-	"os"       // os
+	"fmt"      // Import the fmt package to format invalid severity values.
+	"log/slog" // Import the slog package for log dispatch and filtering.
+	"os"       // Import the os package for logger-owned files and stdout.
 
-	"github.com/thorsphere/tserr" // tserr
-	"github.com/thorsphere/tsfio" // tsfio
+	"github.com/thorsphere/tserr" // Import the tserr package for configuration errors.
+	"github.com/thorsphere/tsfio" // Import the tsfio package for named log files.
 )
 
-// Logger contains a log.logger for logging and the minimum level for logging.
-// The minimum level for logging is set with SetLevel.
+// Logger provides severity-filtered JSON logging to a configurable destination.
+// Use [New] to construct a Logger; the zero value is not ready for use.
+// A Logger must not be copied after construction.
 type Logger struct {
-	minLvl   *slog.LevelVar // minimum level for logging
-	logger   *slog.Logger   // for logging
-	out      io.Writer      // file for logging
-	outFn    tsfio.Filename // filename for logging
-	outOwned bool           // whether the output file is owned by the logger and should be closed by it
+	minLvl  *slog.LevelVar // Minimum severity shared by the JSON handlers.
+	logger  *slog.Logger   // Logger for the current destination.
+	outFile *os.File       // Current owned file, or nil for stdout or discard.
 }
 
-// New creates a new logger with default minimum level Info for logging. To alter
-// the minimum level for logging use SetLevel. Logging is set to Stdout. To
-// change logging output use SetOutput.
+// New returns an independent logger that writes to standard output at [InfoLevel]
+// and above.
 func New() *Logger {
-	// Set output to os.Stdout
-	o := os.Stdout
-	// Create a new slog.LevelVar for the minimum level for logging
-	l := new(slog.LevelVar)
-	// Set the minimum level for logging to defaultMinLvl
-	l.Set(slog.Level(defaultMinLvl))
-	// Create a new slog.Handler for JSON logging with output o and minimum level l
-	h := slog.NewJSONHandler(o, &slog.HandlerOptions{AddSource: false, Level: l, ReplaceAttr: level})
-	// Return a new Logger with the created slog.Handler, output o and
-	// output filename StdoutLogger
-	return &Logger{
-		minLvl:   l,
-		logger:   slog.New(h),
-		out:      o,
-		outFn:    StdoutLogger,
-		outOwned: false,
-	}
+	// Allocate the threshold used by every destination on this logger.
+	l := &Logger{minLvl: new(slog.LevelVar)}
+	// Set the initial threshold.
+	l.minLvl.Set(slog.Level(defaultMinLvl))
+	// Use standard output without taking ownership of it.
+	l.setWriter(os.Stdout)
+	// Return the configured logger.
+	return l
 }
 
-// SetLevel sets the logging level. All levels equal or higher than the set level
-// are logged. All log messages with levels below the set level are discarded.
-// SetLevel returns an error for undefined levels, otherwise nil. If the provided
-// level is lower than Trace level, the lowest level, the minimum level is set
-// to Trace. If the provided level is higher than Fatal level, the highest level,
-// the minimum level is set to Fatal.
+// SetLevel sets the minimum severity to level. Values between named levels are
+// valid. If level is outside [TraceLevel] through [FatalLevel], SetLevel clamps
+// it to the nearest endpoint and returns an error.
 func (l *Logger) SetLevel(level Level) error {
-	// Initially set error e to nil
-	var e error = nil
-	// If level is lower than Trace, the lowest level, return an error and
-	// set the minimum level to Trace.
-	if level < TraceLevel {
-		// Set error to not existent
-		e = tserr.NotExistent(fmt.Sprintf("log level %d", level))
-		// Set minimum level to Trace level
-		l.minLvl.Set(slog.Level(TraceLevel))
-		// If level is higher than Fatal, the highest level, return an error and
-		// set the minimum level to Fatal.
-	} else if level > FatalLevel {
-		// Set error to not existent
-		e = tserr.NotExistent(fmt.Sprintf("log level %d", level))
-		// Set minimum level to Fatal level
-		l.minLvl.Set(slog.Level(FatalLevel))
-	} else {
-		// Set minimum level to provided level
-		l.minLvl.Set(slog.Level(level))
+	// Apply the closest supported threshold, even if level is invalid.
+	threshold := min(max(level, TraceLevel), FatalLevel)
+	// Update the threshold used by the current and future destinations.
+	l.minLvl.Set(slog.Level(threshold))
+	// Report an invalid level using the original value.
+	if threshold != level {
+		// Return an error to indicate that the requested threshold was clamped.
+		return tserr.NotExistent(fmt.Sprintf("log level %d", level))
 	}
-	// Return e
-	return e
+	// Return no error for a supported threshold.
+	return nil
 }
 
-// SetOutput sets the logging output to fn. Special loggers are
-// 'stdout' for logging to Stdout (default)
-// 'discard' for no logging
-// 'tmp' for logging to tslog_* in the temporary directory
-// If SetOuput returns an error, logging is set to Stdout
+// SetOutput sets the destination to fn without changing the severity threshold.
+// Use [StdoutLogger] for standard output, [DiscardLogger] to discard records,
+// or [TmpLogger] for a new tslog_* file in the system temporary directory.
+// Other values are treated as file paths.
+//
+// SetOutput closes the previous owned file without deleting it. On error,
+// logging falls back to standard output. Do not call SetOutput concurrently
+// with logging or another output change on the same logger.
 func (l *Logger) SetOutput(fn tsfio.Filename) error {
-
+	// Release any owned file before changing destinations.
 	if err := l.closeOut(); err != nil {
-		// If closeOut returns an error, set logging output to Stdout and return an error
-		l.setStdout()
-		// Return error
-		return tserr.Op(&tserr.OpArgs{Op: "close log output", Fn: string(l.outFn), Err: err})
+		// Restore standard output before returning the close error.
+		l.setWriter(os.Stdout)
+		// Return the error with the previous file's path.
+		return err
 	}
 
-	// Handle special loggers
+	// Handle destinations that do not use an owned file.
 	switch fn {
 	case DiscardLogger:
-		// discard, no logging
-		l.noLogger()
-		// Return nil
+		// Disable log records without encoding them to JSON.
+		l.logger = slog.New(slog.DiscardHandler)
+		// Return no error for the discard destination.
 		return nil
 	case StdoutLogger:
-		// Logging to Stdout
-		l.setStdout()
-		// Return nil
-		return nil
-	case TmpLogger:
-		// Define pattern for the temporary file
-		p := fmt.Sprintf("%v_*", defaultPattern)
-		// Create temporary file for logging
-		f, err := os.CreateTemp(os.TempDir(), p)
-		// If it fails, return an error
-		if err != nil {
-			// Set logging output to Stdout
-			l.setStdout()
-			// Return error
-			return tserr.Op(&tserr.OpArgs{Op: "create temp file", Fn: p, Err: err})
-		}
-		l.setFile(f, TmpLogger, true)
-		// Return nil
+		// Use standard output without taking ownership of it.
+		l.setWriter(os.Stdout)
+		// Return no error for standard output.
 		return nil
 	}
 
-	// Check filename using tsfio.CheckFile
-	if err := tsfio.CheckFile(fn); err != nil {
-		// If the check fails, set logging output to Stdout and return an error
-		l.setStdout()
-		// Return error
-		return tserr.Check(&tserr.CheckArgs{F: string(fn), Err: err})
+	// Open the requested named or temporary file.
+	f, err := openOutputFile(fn)
+	// Fall back to standard output if the file could not be opened.
+	if err != nil {
+		// Restore standard output without changing the threshold.
+		l.setWriter(os.Stdout)
+		// Return the original error with operation context.
+		return err
 	}
-
-	// Open file with filename fn
-	f, e := tsfio.OpenFile(fn)
-	// If OpenFile fails, set logging output to Stdout and return an error
-	if e != nil {
-		// Set logging output to Stdout
-		l.setStdout()
-		// Return error
-		return tserr.Op(&tserr.OpArgs{Op: "open file", Fn: string(fn), Err: e})
-	}
-	// Set logging to file f with filename fn.
-	l.setFile(f, fn, true)
-	// Return nil
+	// Take ownership of the file so the next output change closes it.
+	l.outFile = f
+	// Route JSON records to the new file.
+	l.setWriter(f)
+	// Return no error for the new destination.
 	return nil
 }
 
 // Trace logs a message at Trace level.
 func (l *Logger) Trace(msg string) {
+	// Log msg if the threshold permits Trace.
 	l.tryLog(TraceLevel, msg)
 }
 
 // Debug logs a message at Debug level.
 func (l *Logger) Debug(msg string) {
+	// Log msg if the threshold permits Debug.
 	l.tryLog(DebugLevel, msg)
 }
 
 // Info logs a message at Info level.
 func (l *Logger) Info(msg string) {
+	// Log msg if the threshold permits Info.
 	l.tryLog(InfoLevel, msg)
 }
 
 // Warn logs a message at Warn level.
 func (l *Logger) Warn(msg string) {
+	// Log msg if the threshold permits Warn.
 	l.tryLog(WarnLevel, msg)
 }
 
-// Error logs error err at Error level.
+// Error logs the message from non-nil err at [ErrorLevel].
 func (l *Logger) Error(err error) {
+	// Log the error message if the threshold permits Error.
 	l.tryLog(ErrorLevel, err.Error())
 }
 
-// Fatal logs error err at Fatal level.
+// Fatal logs the message from non-nil err at [FatalLevel] without terminating
+// the program.
 func (l *Logger) Fatal(err error) {
+	// Log the error message without exiting.
 	l.tryLog(FatalLevel, err.Error())
 }
