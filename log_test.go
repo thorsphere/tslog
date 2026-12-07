@@ -1,380 +1,161 @@
-// Copyright (c) 2023-2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2023-2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tslog_test
 
-// Import standard library packages, tserr and tsfio.
+// Import packages.
 import (
-	"errors"  // errors
-	"fmt"     // fmt
-	"testing" // testing
+	"os"            // Import the os package to discover temporary log files.
+	"path/filepath" // Import the filepath package to construct fixture paths.
+	"strings"       // Import the strings package to check temporary file names.
+	"testing"       // Import the testing package for public API tests.
 
-	"github.com/thorsphere/tserr" // tserr
-	"github.com/thorsphere/tsfio" // tsfio
-	"github.com/thorsphere/tslog" // tslog
+	"github.com/thorsphere/tsfio" // Import the tsfio package for named log files.
+	"github.com/thorsphere/tslog" // Import the tslog package to test its public API.
 )
 
-// A testcase serves input data for tests. A testcases contains the level and message.
-type testcase struct {
-	level tslog.Level // Log level
-	in    string      // Log message
+// TestNewDefaults verifies that a fresh logger writes to stdout at Info and above.
+func TestNewDefaults(t *testing.T) {
+	// Capture the stdout that New sees without changing the default logger.
+	withTestStdout(t, func(path string) {
+		// Use the new logger without changing its configuration.
+		testLoggerAll(t, testcases, tslog.New())
+		// Require exactly Info, Warn, Error, and Fatal in order.
+		assertLoggerRecords(t, path, testcases[2:])
+	})
 }
 
-// A testingtype interface implements Error and Fatal for T, B and F.
-// The interface enables generic functions for all test types T, B and F.
-type testingtype interface {
-	*testing.T | *testing.B | *testing.F // Interface constraint to T, B and F
-	Error(a ...any)                      // Record formated output followed by Fail
-	Fatal(a ...any)                      // Record formated output followed by FailNow
-}
-
-// Slice of testcases
-var (
-	testcases = []*testcase{
-		{tslog.TraceLevel, "test"},
-		{tslog.DebugLevel, " "},
-		{tslog.InfoLevel, "Hello World!"},
-		{tslog.WarnLevel, "Warning!"},
-		{tslog.ErrorLevel, "!12345"},
-		{tslog.FatalLevel, "\n"},
+// TestPackageThreshold verifies package-level filtering, threshold equality,
+// intermediate levels, and clamping after configuration errors.
+func TestPackageThreshold(t *testing.T) {
+	// Define the first visible record and expected error for each threshold.
+	cases := []struct {
+		name  string      // Subtest name.
+		level tslog.Level // Requested threshold.
+		first int         // Index of the first visible record in testcases.
+		fail  bool        // Whether SetLevel should report clamping.
+	}{
+		{name: "trace", level: tslog.TraceLevel, first: 0},
+		{name: "debug", level: tslog.DebugLevel, first: 1},
+		{name: "info", level: tslog.InfoLevel, first: 2},
+		{name: "warn", level: tslog.WarnLevel, first: 3},
+		{name: "error", level: tslog.ErrorLevel, first: 4},
+		{name: "fatal", level: tslog.FatalLevel, first: 5},
+		{name: "between info and warn", level: tslog.InfoLevel + 1, first: 3},
+		{name: "below trace", level: tslog.TraceLevel - 1, first: 0, fail: true},
+		{name: "above fatal", level: tslog.FatalLevel + 1, first: 5, fail: true},
 	}
-)
-
-// TestNotSet performs logging of all testcases with default settings.
-// Expected result is logging to Stdout.
-func TestNotSet(t *testing.T) {
-	testLogAll(t, testcases)
-}
-
-// TestDefaultLog retrieves default global pre-defined standard logger
-// and performs logging of all testcases.
-func TestDefaultLog(t *testing.T) {
-	// Retrieve the global pre-defined standard logger in l
-	l := tslog.Default()
-	// Perform logging of all testcases with l
-	testLoggerAll(t, testcases, l)
-}
-
-// TestStdout performs logging with the default logger set to stdout.
-// Expected result is logging to Stdout.
-func TestStdout(t *testing.T) {
-	// Set output of the default logger to Stdout
-	tslog.SetOutput(tslog.StdoutLogger)
-	// Perform logging of testcases
-	testLogAll(t, testcases)
-}
-
-// TestDiscard performs logging with the default logger set to discard.
-// Expected result is no logging.
-func TestDiscard(t *testing.T) {
-	// Set output of the default logger to discard
-	tslog.SetOutput(tslog.DiscardLogger)
-	// Perform logging of testcases
-	testLogAll(t, testcases)
-}
-
-// TestTmp performs logging with the default logger set to a temporary file.
-// Expected result is logging in a temporary file in the temporary directory.
-func TestTmp(t *testing.T) {
-	// Set output of the default logger to a temporary file
-	tslog.SetOutput(tslog.TmpLogger)
-	// Perform logging of testcases
-	testLogAll(t, testcases)
-}
-
-// TestDir sets output of the default logger to a directory. It is expected to
-// return an error. The test fails if no error is returned.
-func TestDir(t *testing.T) {
-	// Create temporary directory d
-	d := tmpDir(t)
-	// Set output of the default logger to d
-	if err := tslog.SetOutput(tsfio.Filename(d)); err == nil {
-		// Record an error if SetOutput returns nil instead of an error
-		t.Error(tserr.NilFailed("Set output to temp directory"))
-	}
-	// Remove the temporary directory d
-	rm(t, d)
-}
-
-// TestLogger performs logging with a newly created logger with output set to a temporary file.
-// It logs all testcases to the created logger and evaluates the output in the temporary file.
-// It records an error if a performed operation reports an error or if the text in the
-// temporary output file does not match the expected result based on the testcases.
-func TestLogger(t *testing.T) {
-	// Create the temporary file fn
-	fn := tmp(t)
-	// Create new logger lg
-	lg := tslog.New()
-	// Set output to temporary file fn
-	if err := lg.SetOutput(fn); err != nil {
-		// Record an error, if SetOutput fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Set output", Fn: string(fn), Err: err}))
-	}
-	// Set logging level to Trace
-	if err := lg.SetLevel(tslog.TraceLevel); err != nil {
-		// Record an error, if SetLevel fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: fmt.Sprintf("Set level to %d for", tslog.TraceLevel), Fn: string(fn), Err: err}))
-	}
-	// Log all testcases using logger lg
-	testLoggerAll(t, testcases, lg)
-	// Evaluate logging in output file fn
-	evaluate(t, fn)
-}
-
-// TestLog performs logging with the default predefined standard logger with output set to a temporary file.
-// It logs all testcases to the default logger and evaluates the output in the temporary file.
-// It records an error if a performed operation reports an error or if the text in the
-// temporary output file does not match the expected result based on the testcases.
-func TestLog(t *testing.T) {
-	// Set output of the default logger to Stdout for testing purpose
-	tslog.SetOutput(tslog.StdoutLogger)
-	// Create the temporary file fn
-	fn := tmp(t)
-	// Set output to temporary file fn
-	if err := tslog.SetOutput(fn); err != nil {
-		// Record an error, if SetOutput fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Set output", Fn: string(fn), Err: err}))
-	}
-	// Set logging level to Trace
-	if err := tslog.SetLevel(tslog.TraceLevel); err != nil {
-		// Record an error, if SetLevel fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: fmt.Sprintf("Set level to %d", tslog.TraceLevel), Fn: string(fn), Err: err}))
-	}
-	// Log all testcases using the default predefined standard logger
-	testLogAll(t, testcases)
-	// Evaluate logging in output file fn
-	evaluate(t, fn)
-}
-
-// TestSetLevelErr sets the log level one below Trace level and one above Fatal level.
-// It expects to receive an error, when calling SetLevel. The test fails if SetLevel
-// returns nil.
-func TestSetLevelErr(t *testing.T) {
-	// Set log level minus one below Trace level
-	if err := tslog.SetLevel(tslog.TraceLevel - 1); err == nil {
-		// Record an error if SetLevel returns nil
-		t.Error(tserr.NilFailed("Set level"))
-	}
-	// Set log level plus one above Fatal level
-	if err := tslog.SetLevel(tslog.FatalLevel + 1); err == nil {
-		// Record an error if SetLevel returns nil
-		t.Error(tserr.NilFailed("Set level"))
-	}
-}
-
-// TestSetLevelTrace tests log messages at all log levels to be logged
-// if log level is set to Trace. It fails if an operation fails or if a
-// messaged is logged other than Trace level.
-func TestSetLevelTrace(t *testing.T) {
-	testLevel(t, testTrace)
-}
-
-// TestSetLevelFatal tests log messages at all log levels to be logged
-// if log level is set to Fatal. It fails if an operation fails or if a
-// messaged is not logged.
-func TestSetLevelFatal(t *testing.T) {
-	testLevel(t, testFatal)
-}
-
-// testLevel iterates all log level from Trace level to Fatal level and calls testfunc tf.
-func testLevel(t *testing.T, tf testfunc) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
-	}
-	// Create an array with all log levels from Trace level to Fatal level
-	lvls := [6]tslog.Level{tslog.TraceLevel, tslog.DebugLevel, tslog.InfoLevel, tslog.WarnLevel, tslog.ErrorLevel, tslog.FatalLevel}
-	// Create the temporary file fn
-	fn := tmp(t)
-	// Set log output to the temporary file fn
-	if err := tslog.SetOutput(fn); err != nil {
-		// Record an error if SetOutput fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Set output", Fn: string(fn), Err: err}))
-	}
-	// Iterate all log levels
-	for _, v := range lvls {
-		// Call testfunc tf for each log level and providing fn
-		tf(t, v, fn)
-	}
-	// Remove the temporary file fn
-	rm(t, fn)
-}
-
-// testTrace implements testfunc. It sets log level to v, logs a testcase at Trace level
-// and evaluates the output in file fn.
-func testTrace(t *testing.T, v tslog.Level, fn tsfio.Filename) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
-	}
-	// Set log level to v
-	if err := tslog.SetLevel(v); err != nil {
-		// Record an error, if SetLevel fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Set level", Fn: fmt.Sprint(v), Err: err}))
-	}
-	// Create testcase with log level Trace
-	tc := testcase{level: tslog.TraceLevel, in: "test"}
-	// Log testcase on log level Trace
-	tslog.Trace(tc.in)
-	// Read contents of file fn
-	in, e := tsfio.ReadFile(fn)
-	// Record an error, if ReadFile fails
-	if e != nil {
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Read file", Fn: string(fn), Err: e}))
-	}
-	// Reset file fn
-	if err := tsfio.ResetFile(fn); err != nil {
-		// Record an error, if ResetFile fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "ResetFile", Fn: string(fn), Err: err}))
-	}
-	// Evaluate log message from fn, in case v equals Trace level
-	if v == tslog.TraceLevel {
-		testMessage(t, in, &tc)
-	} else {
-		// Check fn for its length, in case v equals a higher than Trace level
-		si := size(t, fn)
-		// Record an error, if length of fn is higher than zero
-		if si > 0 {
-			t.Error(tserr.EqualInt(&tserr.EqualIntArgs{Var: "Size of log file", Actual: si, Want: 0}))
-		}
-	}
-}
-
-// testFatal implements testfunc. It sets log level to v, logs a testcase at Fatal level
-// and evaluates the output in file fn.
-func testFatal(t *testing.T, v tslog.Level, fn tsfio.Filename) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
-	}
-	// Set log level to v
-	if err := tslog.SetLevel(v); err != nil {
-		// Record an error, if SetLevel fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Set level", Fn: fmt.Sprint(v), Err: err}))
-	}
-	// Create testcase with log level Fatal
-	tc := testcase{level: tslog.FatalLevel, in: "test"}
-	// Log testcase on log level Fatal
-	tslog.Fatal(errors.New(tc.in))
-	// Reset file fn
-	in, e := tsfio.ReadFile(fn)
-	// Record an error, if ReadFile fails
-	if e != nil {
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Read file", Fn: string(fn), Err: e}))
-	}
-	// Reset file fn
-	if err := tsfio.ResetFile(fn); err != nil {
-		// Record an error, if ResetFile fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "ResetFile", Fn: string(fn), Err: err}))
-	}
-	// Evaluate log message from fn
-	testMessage(t, in, &tc)
-}
-
-// testLogAll logs all testcases in tc. It panics, if t is nil. It records an error if
-// tc is nil or if logging of a testcase in tc fails.
-func testLogAll(t *testing.T, tc []*testcase) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
-	}
-	// Record an error if tc is nil
-	if tc == nil {
-		t.Error(tserr.NilPtr())
-	}
-	// Iterate all testcases in tc
-	for i := range tc {
-		// Log all testcases
-		if e := testLog(tc[i]); e != nil {
-			// Record an error if logging fails
-			t.Error(tserr.Op(&tserr.OpArgs{Op: "test log", Fn: fmt.Sprint(tc[i]), Err: e}))
-		}
-	}
-}
-
-// testLog logs testcase tc. It returns an error fi tc is nil or if the log level
-// of the testcase does not exist.
-func testLog(tc *testcase) error {
-	// Return an error if tc is nil
-	if tc == nil {
-		return tserr.NilPtr()
-	}
-	// Log according to the defined log level in testcase tc
-	switch tc.level {
-	case tslog.TraceLevel:
-		tslog.Trace(tc.in)
-	case tslog.DebugLevel:
-		tslog.Debug(tc.in)
-	case tslog.InfoLevel:
-		tslog.Info(tc.in)
-	case tslog.WarnLevel:
-		tslog.Warn(tc.in)
-	case tslog.ErrorLevel:
-		tslog.Error(errors.New(tc.in))
-	case tslog.FatalLevel:
-		tslog.Fatal(errors.New(tc.in))
-	default:
-		// Return an error if the log level does not exist
-		return tserr.NotExistent(fmt.Sprintf("%d", tc.level))
-	}
-	// Return nil
-	return nil
-}
-
-// testLoggerAll logs all testcases in tc using the logger l. It panics
-// if t is nil. It stops execution if l or tc are nil. It records an error
-// if the testcase is nil or if logging fails.
-func testLoggerAll(t *testing.T, tc []*testcase, l *tslog.Logger) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
-	}
-	// Stop execution if l or tc are nil
-	if (l == nil) || (tc == nil) {
-		t.Fatal(tserr.NilPtr())
-	}
-	// Iterate all testcases in tc
-	for i := range tc {
-		// Record an error if the testcase is nil
-		if tc[i] == nil {
-			t.Error(tserr.NilPtr())
-		} else {
-			// Log testcase with logger l
-			if e := testLogger(tc[i], l); e != nil {
-				// Record an error if logging fails
-				t.Error(tserr.Op(&tserr.OpArgs{Op: "test log", Fn: fmt.Sprint(tc[i]), Err: e}))
+	// Exercise all named severities at each threshold.
+	for _, tc := range cases {
+		// Keep each threshold and its output isolated from other cases.
+		t.Run(tc.name, func(t *testing.T) {
+			// Use a fresh file so the assertions run before fixture cleanup.
+			path := filepath.Join(t.TempDir(), "records.jsonl")
+			// Restore the shared logger and close its file before fixture removal.
+			restoreDefaultLogger(t)
+			// Route the package-level functions to this case's file.
+			setPackageTestOutput(t, tsfio.Filename(path))
+			// Require the expected SetLevel result before checking its effect.
+			if err := tslog.SetLevel(tc.level); (err != nil) != tc.fail {
+				// Report an unexpected success or error.
+				t.Fatalf("SetLevel(%d) = %v, want error: %t", tc.level, err, tc.fail)
 			}
-		}
+			// Emit all severities, including records that should be filtered.
+			logPackageTestRecords()
+			// Check the full output, including the absence of extra records.
+			assertLoggerRecords(t, path, testcases[tc.first:])
+		})
 	}
 }
 
-// testLogger logs the testcase using logger l. It returns an error
-// if l or tc are nil. It also returns an error if the log level
-// in testcase tc does not exist.
-func testLogger(tc *testcase, l *tslog.Logger) error {
-	// Return an error if l or tc are nil
-	if (l == nil) || (tc == nil) {
-		return tserr.NilPtr()
+// TestPackageStdoutAndDiscard verifies explicit stdout, error fallback, sharing
+// with Default, and discard behavior for records that pass the threshold.
+func TestPackageStdoutAndDiscard(t *testing.T) {
+	// Exercise both ways of routing the package logger to stdout.
+	for _, tc := range []struct {
+		name     string // Subtest name.
+		fallback bool   // Whether to reach stdout through an output error.
+	}{
+		{name: "explicit stdout"},
+		{name: "fallback stdout", fallback: true},
+	} {
+		// Keep output captures and configuration local to each case.
+		t.Run(tc.name, func(t *testing.T) {
+			// Reset the shared logger after the stdout capture restores os.Stdout.
+			restoreDefaultLogger(t)
+			// Establish a threshold above the default to detect resets on output changes.
+			if err := tslog.SetLevel(tslog.WarnLevel); err != nil {
+				// Stop if the threshold is not usable.
+				t.Fatal(err)
+			}
+			// Capture stdout for routing and discard assertions.
+			withTestStdout(t, func(path string) {
+				// Start elsewhere so fallback must actually switch destinations.
+				setPackageTestOutput(t, tslog.DiscardLogger)
+				// Select stdout explicitly or trigger fallback with a directory.
+				if !tc.fallback {
+					// Require the reserved destination to succeed.
+					setPackageTestOutput(t, tslog.StdoutLogger)
+				} else if err := tslog.SetOutput(tsfio.Filename(t.TempDir())); err == nil {
+					// Require the package wrapper to propagate the error.
+					t.Fatal("SetOutput accepted a directory")
+				}
+				// The threshold must still exclude Info.
+				tslog.Info("filtered")
+				// Emit through both public paths to the same configured destination.
+				tslog.Warn("package logger")
+				tslog.Default().Warn("shared logger")
+				// Discard a record that would otherwise be visible on stdout.
+				setPackageTestOutput(t, tslog.DiscardLogger)
+				tslog.Warn("discarded")
+				// Require exactly the two records emitted while stdout was selected.
+				assertLoggerRecords(t, path, []*testcase{
+					{level: tslog.WarnLevel, in: "package logger"},
+					{level: tslog.WarnLevel, in: "shared logger"},
+				})
+			})
+		})
 	}
-	// Log testcase according to the defined log level
-	// in the testcase
-	switch tc.level {
-	case tslog.TraceLevel:
-		l.Trace(tc.in)
-	case tslog.DebugLevel:
-		l.Debug(tc.in)
-	case tslog.InfoLevel:
-		l.Info(tc.in)
-	case tslog.WarnLevel:
-		l.Warn(tc.in)
-	case tslog.ErrorLevel:
-		l.Error(errors.New(tc.in))
-	case tslog.FatalLevel:
-		l.Fatal(errors.New(tc.in))
-	default:
-		// Return an error if the log level in the testcase does not exist.
-		return tserr.NotExistent(fmt.Sprintf("%d", tc.level))
+}
+
+// TestPackageTmpOutput verifies that TmpLogger writes to a retained temporary file.
+func TestPackageTmpOutput(t *testing.T) {
+	// Restrict temporary output to a fixture owned by this test.
+	dir := t.TempDir()
+	// Override TMPDIR only for this non-parallel test.
+	t.Setenv("TMPDIR", dir)
+	// Skip if the platform would create an output file outside the fixture.
+	if os.TempDir() != dir {
+		// Avoid leaving an unknown file in the system temporary directory.
+		t.Skip("os.TempDir does not use TMPDIR on this platform")
 	}
-	// Return nil
-	return nil
+	// Restore the default configuration before the temporary directory is removed.
+	restoreDefaultLogger(t)
+	// Make the temporary-output assertion independent of the initial threshold.
+	if err := tslog.SetLevel(tslog.InfoLevel); err != nil {
+		// Stop if the threshold is not usable.
+		t.Fatal(err)
+	}
+	// Open temporary output and write a record through the package API.
+	setPackageTestOutput(t, tslog.TmpLogger)
+	tslog.Info("temporary record")
+	// Close the owned output before checking that the file was retained.
+	setPackageTestOutput(t, tslog.DiscardLogger)
+	// Locate the file created by TmpLogger.
+	entries, err := os.ReadDir(dir)
+	// Stop if the fixture cannot be inspected.
+	if err != nil {
+		// Report the filesystem error.
+		t.Fatal(err)
+	}
+	// Require exactly one regular file with the documented prefix.
+	if len(entries) != 1 || !entries[0].Type().IsRegular() || !strings.HasPrefix(entries[0].Name(), "tslog_") {
+		// Report missing, extra, or incorrectly named output.
+		t.Fatalf("want one tslog_* file in %q, got %v", dir, entries)
+	}
+	// Verify the retained output rather than just checking that it exists.
+	assertLoggerRecords(t, filepath.Join(dir, entries[0].Name()), []*testcase{{level: tslog.InfoLevel, in: "temporary record"}})
 }
