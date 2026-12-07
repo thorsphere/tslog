@@ -1,232 +1,203 @@
-// Copyright (c) 2023-2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2023-2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tslog_test
 
-// Import standard library packages, tserr and tsfio.
+// Import packages.
 import (
-	"bufio"         // bufio
-	"bytes"         // bytes
-	"encoding/json" // json
-	"fmt"           // fmt
-	"os"            // os
-	"testing"       // testing
-	"time"          // time
+	"encoding/json" // Import the json package to decode log records.
+	"errors"        // Import the errors package to construct error messages.
+	"os"            // Import the os package to capture stdout.
+	"path/filepath" // Import the filepath package to construct fixture paths.
+	"testing"       // Import the testing package for helpers and assertions.
+	"time"          // Import the time package to validate log timestamps.
 
-	"github.com/thorsphere/tserr" // tserr
-	"github.com/thorsphere/tsfio" // tsfio
-	"github.com/thorsphere/tslog" // tslog
+	"github.com/thorsphere/tsfio" // Import the tsfio package for output destinations.
+	"github.com/thorsphere/tslog" // Import the tslog package to exercise the public API.
 )
 
-// A testfunc is a function testing logging into a file.
-type testfunc func(*testing.T, tslog.Level, tsfio.Filename)
-
-// Interface fio is constrained to type tsfio.Filename and tsfio.Directory
-type fio interface {
-	tsfio.Filename | tsfio.Directory
+// testcase represents an expected log record and the message to emit.
+type testcase struct {
+	level tslog.Level // Severity of the record.
+	in    string      // Message of the record.
 }
 
-// Struct logmsg contains the content of the log message.
-// - Lvl: log level as string
-// - Msg: log message as string
-// - Now: timestamp as string
-type logmsg struct {
-	Lvl string `json:"level"` // level
-	Msg string `json:"msg"`   // message
-	Now string `json:"time"`  // timestamp
+// testcases contains one record per named severity, in ascending order.
+var testcases = []*testcase{
+	{level: tslog.TraceLevel, in: "test"},        // Trace record.
+	{level: tslog.DebugLevel, in: " "},           // Debug record with whitespace.
+	{level: tslog.InfoLevel, in: "Hello World!"}, // Info record.
+	{level: tslog.WarnLevel, in: "Warning!"},     // Warn record.
+	{level: tslog.ErrorLevel, in: "!12345"},      // Error record.
+	{level: tslog.FatalLevel, in: "\n"},          // Fatal record with a newline that must be escaped.
 }
 
-// Mapping Level to string
+// levelToString maps named severities to their expected JSON labels.
 var levelToString = map[tslog.Level]string{
-	tslog.TraceLevel: "trace",
-	tslog.DebugLevel: "debug",
-	tslog.InfoLevel:  "info",
-	tslog.WarnLevel:  "warn",
-	tslog.ErrorLevel: "error",
-	tslog.FatalLevel: "fatal",
+	tslog.TraceLevel: "trace", // Label for Trace.
+	tslog.DebugLevel: "debug", // Label for Debug.
+	tslog.InfoLevel:  "info",  // Label for Info.
+	tslog.WarnLevel:  "warn",  // Label for Warn.
+	tslog.ErrorLevel: "error", // Label for Error.
+	tslog.FatalLevel: "fatal", // Label for Fatal.
 }
 
-const (
-	// Layout for timestamp in the log message
-	timeLayout string = time.RFC3339Nano
-)
+// restoreDefaultLogger registers cleanup that restores the shared logger to
+// its documented defaults; tests that use it must not run in parallel.
+func restoreDefaultLogger(t *testing.T) {
+	// Register restoration even when an assertion stops the test early.
+	t.Cleanup(func() {
+		// Restore the threshold even if switching destinations later reports an error.
+		if err := tslog.Default().SetLevel(tslog.InfoLevel); err != nil {
+			// Report a failure to restore the threshold.
+			t.Errorf("restore default level: %v", err)
+		}
+		// Close owned output and restore stdout before the output fixture is removed.
+		if err := tslog.Default().SetOutput(tslog.StdoutLogger); err != nil {
+			// Report a failure while restoring stdout.
+			t.Errorf("restore default output: %v", err)
+		}
+	})
+}
 
-// tmpLog creates a temp log file tslog_test_* in the temp directory.
-// It returns the temp filename. In case of errors tmpLog returns Stdout.
-func tmp[T testingtype](tt T) tsfio.Filename {
-	// Panic if tt is nil
-	if tt == nil {
-		panic("nil pointer")
+// setPackageTestOutput sets the package logger's output to fn or stops the test.
+func setPackageTestOutput(t *testing.T, fn tsfio.Filename) {
+	// Attribute failures to the calling test.
+	t.Helper()
+	// Require the package wrapper to switch destinations successfully.
+	if err := tslog.SetOutput(fn); err != nil {
+		// Report the destination and original error.
+		t.Fatalf("SetOutput(%q): %v", fn, err)
 	}
-	// Create temp log file tslog_test_* in the temp directory
-	f, err := os.CreateTemp(os.TempDir(), "tslog_test_*")
-	// In case of an error fall back to Stdout for logging
+}
+
+// withTestStdout calls run with the path of a file capturing stdout for the
+// duration of the call. The calling test must not run in parallel.
+func withTestStdout(t *testing.T, run func(path string)) {
+	// Attribute setup and cleanup failures to the calling test.
+	t.Helper()
+	// Use a file to capture output without needing a concurrent pipe reader.
+	path := filepath.Join(t.TempDir(), "stdout.jsonl")
+	// Open the capture file before changing process-wide state.
+	capture, err := os.Create(path)
+	// Stop if there is no capture file.
 	if err != nil {
-		// Close temporary file
-		f.Close()
-		// Record error
-		tt.Error(tserr.Op(&tserr.OpArgs{Op: "create", Fn: f.Name(), Err: err}))
-		// Return Stdout
-		return tslog.StdoutLogger
+		// Report the filesystem error.
+		t.Fatal(err)
 	}
-	// Retrieve filename of temporary file f
-	fn := tsfio.Filename(f.Name())
-	// Close temporary file f
-	if err := f.Close(); err != nil {
-		// Record an error, if close fails
-		tt.Error(tserr.Op(&tserr.OpArgs{Op: "close", Fn: string(fn), Err: err}))
-	}
-	// Return filename of temp log file tslog_test_*
-	return fn
+	// Save the original process stdout.
+	stdout := os.Stdout
+	// Restore stdout even if run stops the test early.
+	defer func() {
+		// Restore the original stream before closing the capture.
+		os.Stdout = stdout
+		// Detect a logger incorrectly closing a stream it does not own.
+		if err := capture.Close(); err != nil {
+			// Report an unexpected close failure.
+			t.Errorf("close stdout capture: %v", err)
+		}
+	}()
+	// Route stdout to the capture while the test exercises the logger.
+	os.Stdout = capture
+	// Let the test exercise routing and inspect the captured records.
+	run(path)
 }
 
-// tmpDir creates a new temporary directory in the default directory for temporary files
-// with the prefix tslog_testdir_ and a random string to the end. In case of an error
-// the execution stops.
-func tmpDir[T testingtype](tt T) tsfio.Directory {
-	// Panic if tt is nil
-	if tt == nil {
-		panic("nil pointer")
-	}
-	// Create the temporary directory
-	d, err := os.MkdirTemp("", "tslog_testdir_*")
-	// Stop execution in case of an error
-	if err != nil {
-		tt.Fatal(tserr.Op(&tserr.OpArgs{Op: "create temp dir", Fn: d, Err: err}))
-	}
-	// Return the temporary Directory
-	return tsfio.Directory(d)
-}
-
-// rm removes the file named Filename a or empty Directory a. In case of an error
-// execution stops.
-func rm[T fio](t *testing.T, a T) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
-	}
-	// Remove file or empty directory
-	if err := os.Remove(string(a)); err != nil {
-		// Stop execution in case of an error
-		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "Remove", Fn: string(a), Err: err}))
-	}
-}
-
-// size returns the length of regular file fn.
-func size[T testingtype](tt T, fn tsfio.Filename) int64 {
-	// Panic if tt is nil
-	if tt == nil {
-		panic("nil pointer")
-	}
-	// Retrieve length of file fn
-	fs, e := tsfio.FileSize(fn)
-	// Record an error, if FileSize fails.
-	if e != nil {
-		tt.Error(tserr.Op(&tserr.OpArgs{Op: "FileSize", Fn: string(fn), Err: e}))
-	}
-	// Return the file size
-	return fs
-}
-
-// scanner returns a *bufio.Scanner on the contents of file fn. The returned Scanner
-// returns each line of the contents of file fn. It panics if tt is nil. Execution
-// stops if reading the file fn fails.
-func scanner[T testingtype](tt T, fn tsfio.Filename) *bufio.Scanner {
-	// Panic if tt is nil
-	if tt == nil {
-		panic("nil pointer")
-	}
-	// Read file fn
-	in, err := tsfio.ReadFile(fn)
-	// Execution stops, if ReadFile fails.
-	if err != nil {
-		tt.Fatal(tserr.Op(&tserr.OpArgs{Op: "Read file", Fn: string(fn), Err: err}))
-	}
-	// Create new buffer on text in file fn
-	bf := bytes.NewBuffer(in)
-	// Create new scanner on buffer with text in file fn
-	fs := bufio.NewScanner(bf)
-	// Set split function to scan lines of the text in file fn
-	fs.Split(bufio.ScanLines)
-	// Return scanner
-	return fs
-}
-
-// evaluate compares the logging result in fn with the testcases. It panics if
-// t is nil. It records an error if a performed operation reports an error or if the text in the
-// temporary output file does not match the expected result based on the testcases.
-func evaluate(t *testing.T, fn tsfio.Filename) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
-	}
-	// Create scanner fs on logging output file fn
-	fs := scanner(t, fn)
-	// Remove logging output file fn
-	rm(t, fn)
-	// Iterate over fs line by line
-	var i, m int = 0, len(testcases)
-	for ; fs.Scan() && i < m; i++ {
-		// Evaluate log file with testcases
-		testMessage(t, fs.Bytes(), testcases[i])
-	}
-	// Record an error if scanner returns an error
-	if err := fs.Err(); err != nil {
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "Scan", Fn: string(fn), Err: err}))
-	}
-	// Record an error if no. lines in logging output file does not equal no. testcases
-	if i != m {
-		t.Error(tserr.EqualInt(&tserr.EqualIntArgs{Var: "No. lines", Actual: int64(i), Want: int64(m)}))
+// logPackageTestRecords emits one fixture record through each package-level logging function.
+func logPackageTestRecords() {
+	// Send each message to the wrapper for its severity.
+	for _, record := range testcases {
+		// Select the matching public wrapper.
+		switch record.level {
+		case tslog.TraceLevel:
+			// Emit the Trace message.
+			tslog.Trace(record.in)
+		case tslog.DebugLevel:
+			// Emit the Debug message.
+			tslog.Debug(record.in)
+		case tslog.InfoLevel:
+			// Emit the Info message.
+			tslog.Info(record.in)
+		case tslog.WarnLevel:
+			// Emit the Warn message.
+			tslog.Warn(record.in)
+		case tslog.ErrorLevel:
+			// Emit the underlying Error message.
+			tslog.Error(errors.New(record.in))
+		case tslog.FatalLevel:
+			// Emit the underlying Fatal message without terminating.
+			tslog.Fatal(errors.New(record.in))
+		}
 	}
 }
 
-// testMessage checks the prefix and the contents of the log message in.
-// The expected prefix and the expected contents is compared to the actual log message.
-// It panics if t is nil. The execution stops if want or in are nil. The test fails
-// if Unmarchal fails, the actual prefix does not match the expected prefix or if the
-// expected message does not equal the actual message.
+// testLoggerAll emits each fixture record in records through l at its named severity.
+func testLoggerAll(t *testing.T, records []*testcase, l *tslog.Logger) {
+	// Attribute fixture failures to the calling test.
+	t.Helper()
+	// Send each message to the method for its severity.
+	for _, record := range records {
+		// Select the matching public method.
+		switch record.level {
+		case tslog.TraceLevel:
+			// Emit the Trace message.
+			l.Trace(record.in)
+		case tslog.DebugLevel:
+			// Emit the Debug message.
+			l.Debug(record.in)
+		case tslog.InfoLevel:
+			// Emit the Info message.
+			l.Info(record.in)
+		case tslog.WarnLevel:
+			// Emit the Warn message.
+			l.Warn(record.in)
+		case tslog.ErrorLevel:
+			// Emit the underlying Error message.
+			l.Error(errors.New(record.in))
+		case tslog.FatalLevel:
+			// Emit the underlying Fatal message without terminating.
+			l.Fatal(errors.New(record.in))
+		default:
+			// Fail if a fixture uses an unsupported severity.
+			t.Fatalf("unsupported fixture severity %d", record.level)
+		}
+	}
+}
+
+// testMessage checks the exact field names, severity label, message, and timestamp of in.
 func testMessage(t *testing.T, in []byte, want *testcase) {
-	// Panic if t is nil
-	if t == nil {
-		panic("nil pointer")
+	// Attribute record failures to the assertion site.
+	t.Helper()
+	// Preserve exact key spelling and distinguish strings from JSON null.
+	var fields map[string]*string
+	// Stop if the record is malformed or contains a non-string, non-null value.
+	if err := json.Unmarshal(in, &fields); err != nil {
+		// Report the malformed record rather than comparing incomplete data.
+		t.Fatalf("decode log record %q: %v", in, err)
 	}
-	// Execution stops if want or in are nil
-	if (want == nil) || (in == nil) {
-		t.Fatal(tserr.NilPtr())
+	// Look up the severity, message, and timestamp using the documented keys.
+	level, msg, stamp := fields["level"], fields["msg"], fields["time"]
+	// Reject missing, null, and extra fields, including source metadata.
+	if len(fields) != 3 || level == nil || msg == nil || stamp == nil {
+		// Report unexpected keys or null values.
+		t.Fatalf("record %q: want exactly the string fields time, level, and msg", in)
 	}
-	// Retrieve wanted log level as string
-	wantl, err := levelStr(want.level)
-	// Record an error if levelStr returns an error
-	if err != nil {
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "level string", Fn: fmt.Sprint(want.level), Err: err}))
+	// Require the documented lowercase name for the named severity.
+	if label, ok := levelToString[want.level]; !ok || *level != label {
+		// Report the unexpected severity and the record that contained it.
+		t.Errorf("record %q: level = %q, want %q for severity %d", in, *level, label, want.level)
 	}
-	// Unmarshal log message in
-	var lmsg logmsg
-	if err := json.Unmarshal(in, &lmsg); err != nil {
-		// Record an error if Unmarshal fails
-		t.Error(tserr.Op(&tserr.OpArgs{Op: "json unmarshal", Fn: string(in), Err: err}))
+	// Compare decoded messages, including whitespace and escaped newlines.
+	if *msg != want.in {
+		// Report a message mismatch.
+		t.Errorf("record %q: msg = %q, want %q", in, *msg, want.in)
 	}
-	// Record an error if the expected log level does not equal the actual log level
-	if lmsg.Lvl != wantl {
-		t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Level", Want: wantl, Actual: lmsg.Lvl}))
+	// Require a parseable RFC3339Nano timestamp.
+	if _, err := time.Parse(time.RFC3339Nano, *stamp); err != nil {
+		// Report an invalid timestamp.
+		t.Errorf("record %q: invalid RFC3339Nano timestamp: %v", in, err)
 	}
-	// Record an error if the expected log message does not equal the actual log message
-	if lmsg.Msg != want.in {
-		t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Message", Want: want.in, Actual: lmsg.Msg}))
-	}
-	// Record an error if the timestamp of the log message cannot be parsed
-	if _, err := time.Parse(timeLayout, lmsg.Now); err != nil {
-		t.Error(tserr.Check(&tserr.CheckArgs{F: lmsg.Now, Err: err}))
-	}
-}
-
-// String implements fmt.Stringer for Level
-func levelStr(lvl tslog.Level) (string, error) {
-	// Return the string for the log level, if it is defined
-	if s, ok := levelToString[lvl]; ok {
-		// Return the string for the log level and nil, if the log level is defined
-		return s, nil
-	}
-	// Return an error for undefined levels
-	return "error", tserr.NotExistent(fmt.Sprintf("log level %d", lvl))
 }
