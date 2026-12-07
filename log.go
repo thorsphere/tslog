@@ -18,7 +18,6 @@ package tslog
 // Import packages.
 import (
 	"log/slog" // Import the slog package for the underlying severity levels.
-	"time"     // Import the time package for the record timestamp format.
 
 	"github.com/thorsphere/tsfio" // Import the tsfio package for the Filename type.
 )
@@ -54,11 +53,10 @@ const (
 	fatalString string = "fatal" // Fatal level as string
 )
 
-// timeLayout, defaultPattern, and defaultMinLvl define the logging defaults.
+// defaultPattern and defaultMinLvl define the logging defaults.
 const (
-	timeLayout     string = time.RFC3339Nano // JSON timestamp format.
-	defaultPattern string = "tslog"          // Temporary file name prefix.
-	defaultMinLvl  Level  = InfoLevel        // Initial logging threshold.
+	defaultPattern string = "tslog"   // Temporary file name prefix.
+	defaultMinLvl  Level  = InfoLevel // Initial logging threshold.
 )
 
 // globalLogger is the shared logger used by the package-level functions.
